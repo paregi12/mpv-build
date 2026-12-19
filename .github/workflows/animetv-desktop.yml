@@ -15,6 +15,10 @@ on:
         description: "Build Linux x64 (Wayland-free) from source"
         type: boolean
         default: true
+      build_linux_arm64:
+        description: "Build Linux arm64 (Wayland-free) from source"
+        type: boolean
+        default: true
       build_macos:
         description: "Build/stage macOS arm64 and x64 dylib bundles"
         type: boolean
@@ -96,6 +100,76 @@ jobs:
         with:
           name: libmpv-linux-x64
           path: dist/animetv/libmpv-linux-x64.tar.gz
+          if-no-files-found: error
+
+  build-linux-arm64:
+    name: Build Linux arm64 (Wayland-free)
+    if: inputs.build_linux_arm64
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Build libmpv in ubuntu:24.04 container
+        run: ARCH=aarch64 bash platforms/linux/container-build.sh
+
+      - name: Stage and verify Linux arm64 libmpv
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            patchelf libmujs3 liblua5.2-0 libdisplay-info1 \
+            libva2 libva-drm2 libva-x11-2 libpipewire-0.3-0t64 libpulse0 libegl1
+          LIBMPV_SRC=$(find libmpv-prefix -type f -name 'libmpv.so.*.*.*' | head -n 1)
+          test -n "$LIBMPV_SRC"
+          OUT="stage/linux-arm64"
+          mkdir -p "$OUT"
+          cp -L "$LIBMPV_SRC" "$OUT/libmpv.so.2"
+          chmod 755 "$OUT/libmpv.so.2"
+          cp -r libmpv-prefix/licenses "$OUT/licenses"
+          for soname in libmujs.so.3 liblua5.2.so.0 libdisplay-info.so.1; do
+            src=$(ldconfig -p | awk -v name="$soname" '$1 == name && $2 ~ /AArch64/ { print $NF; exit }')
+            test -n "$src"
+            cp -L "$src" "$OUT/$soname"
+            chmod 755 "$OUT/$soname"
+          done
+          patchelf --set-rpath '$ORIGIN' "$OUT/libmpv.so.2"
+          echo "=== NEEDED ==="
+          readelf -d "$OUT/libmpv.so.2" | grep -E "NEEDED|RPATH|RUNPATH|SONAME"
+          if readelf -d "$OUT/libmpv.so.2" | grep -qi "wayland"; then
+            echo "Unexpected Wayland dependency in libmpv.so.2" >&2
+            exit 1
+          fi
+          echo "=== ldd ==="
+          ldd "$OUT/libmpv.so.2"
+          if ldd "$OUT/libmpv.so.2" | grep -q "not found"; then
+            echo "Unresolved shared library dependency in libmpv.so.2" >&2
+            exit 1
+          fi
+          python3 -c '
+          import ctypes, os, sys
+          lib = ctypes.CDLL(sys.argv[1], mode=os.RTLD_NOW)
+          lib.mpv_create.restype = ctypes.c_void_p
+          lib.mpv_initialize.argtypes = [ctypes.c_void_p]
+          lib.mpv_terminate_destroy.argtypes = [ctypes.c_void_p]
+          lib.mpv_terminate_destroy.restype = None
+          p = lib.mpv_create()
+          assert p, "mpv_create failed"
+          try:
+              r = lib.mpv_initialize(p)
+              assert r >= 0, f"mpv_initialize failed with code {r}"
+          finally:
+              lib.mpv_terminate_destroy(p)
+          print("Linux arm64 libmpv smoke test OK")
+          ' "$OUT/libmpv.so.2"
+          mkdir -p dist/animetv
+          tar -czf dist/animetv/libmpv-linux-arm64.tar.gz -C "$OUT" .
+
+      - name: Upload Linux arm64 artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: libmpv-linux-arm64
+          path: dist/animetv/libmpv-linux-arm64.tar.gz
           if-no-files-found: error
 
   build-macos:
@@ -242,8 +316,8 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    if: always() && inputs.publish_release && (needs.build-linux-x64.result == 'success' || needs.build-linux-x64.result == 'skipped') && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') && (needs.build-windows-x64.result == 'success' || needs.build-windows-x64.result == 'skipped') && (needs.build-linux-x64.result == 'success' || needs.build-macos.result == 'success' || needs.build-windows-x64.result == 'success')
-    needs: [build-linux-x64, build-macos, build-windows-x64]
+    if: always() && inputs.publish_release && (needs.build-linux-x64.result == 'success' || needs.build-linux-x64.result == 'skipped') && (needs.build-linux-arm64.result == 'success' || needs.build-linux-arm64.result == 'skipped') && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') && (needs.build-windows-x64.result == 'success' || needs.build-windows-x64.result == 'skipped') && (needs.build-linux-x64.result == 'success' || needs.build-linux-arm64.result == 'success' || needs.build-macos.result == 'success' || needs.build-windows-x64.result == 'success')
+    needs: [build-linux-x64, build-linux-arm64, build-macos, build-windows-x64]
     permissions:
       contents: write
     runs-on: ubuntu-latest
