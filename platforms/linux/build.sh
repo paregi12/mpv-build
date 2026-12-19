@@ -82,10 +82,6 @@ NV_CODEC_HEADERS_VERSION nv-codec-headers version
 NV_CODEC_HEADERS_URL nv-codec-headers url
 NV_CODEC_HEADERS_REF nv-codec-headers ref
 NV_CODEC_HEADERS_COMMIT nv-codec-headers commit
-WAYLAND_VERSION wayland version
-WAYLAND_URL wayland url
-WAYLAND_REF wayland ref
-WAYLAND_COMMIT wayland commit
 """.strip().splitlines()
 
 with open(sys.argv[1], encoding="utf-8") as source:
@@ -123,7 +119,7 @@ PY
 }
 
 resolve_pins dav1d:git nv-codec-headers:git ffmpeg:git shaderc:git libplacebo:git libass:git \
-  wayland:git mpv:git
+  mpv:git
 
 checkout_verified_ref() {
   local url="$1"
@@ -421,32 +417,7 @@ main() {
   make install
   finish_step libass
 
-  # ─── Step 7: wayland (headers, scanner) ────────────────────────────────────
-  # mpv's pin requires wayland-client, wayland-cursor and wayland-scanner
-  # >= 1.23, above what the pinned container ships (noble: 1.22). It installs
-  # into the prefix, whose pkg-config files come first and whose
-  # wayland-scanner mpv's meson finds first on PATH. libwayland stays shared:
-  # libmpv links libwayland-client.so.0 and libwayland-cursor.so.0 by soname
-  # and uses the host's at run time, the one copy libva and libEGL share the
-  # embedder's wl_display through; the tarball ships neither.
-  echo "==> Installing wayland $WAYLAND_VERSION (headers, scanner)..."
-  checkout_verified_ref \
-    "$WAYLAND_URL" "$WAYLAND_REF" "$WAYLAND_COMMIT" \
-    "$srcdir/wayland-${WAYLAND_VERSION}"
-  apply_patch_series wayland "$srcdir/wayland-${WAYLAND_VERSION}"
-  cd "wayland-${WAYLAND_VERSION}"
-
-  meson setup build \
-    --prefix="$prefix" \
-    -Dtests=false \
-    -Ddocumentation=false \
-    -Ddtd_validation=false
-
-  ninja -C build -j"$jobs"
-  ninja -C build install
-  finish_step wayland
-
-  # ─── Step 8: mpv (shared libmpv) ───────────────────────────────────────────
+  # ─── Step 7: mpv (shared libmpv) ───────────────────────────────────────────
   echo "==> Building mpv $MPV_VERSION (shared libmpv only)..."
   checkout_verified_ref \
     "$MPV_URL" "$MPV_REF" "$MPV_COMMIT" \
@@ -489,14 +460,14 @@ main() {
     -Ddrm=enabled \
     -Dvaapi=enabled \
     -Dvaapi-drm=enabled \
-    -Dvaapi-wayland=enabled \
+    -Dvaapi-wayland=disabled \
     -Dcuda-hwaccel=enabled \
     -Dcuda-interop=enabled \
     -Dalsa=enabled \
     -Dpulse=enabled \
     -Dpipewire=enabled \
     -Dvdpau=disabled \
-    -Dwayland=enabled \
+    -Dwayland=disabled \
     -Dx11=disabled
 
   ninja -C build -j"$jobs"
@@ -515,7 +486,6 @@ main() {
     "shaderc=$srcdir/shaderc-v${SHADERC_VERSION}" \
     "libplacebo=$srcdir/libplacebo-v${LIBPLACEBO_VERSION}" \
     "libass=$srcdir/libass-${LIBASS_VERSION}" \
-    "wayland=$srcdir/wayland-${WAYLAND_VERSION}" \
     "mpv=$srcdir/mpv-${MPV_VERSION}"
   finish_step "licence texts"
   echo "==> libmpv build complete. Output in $prefix"

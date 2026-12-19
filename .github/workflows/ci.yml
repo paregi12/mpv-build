@@ -1,14 +1,6 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - develop
-    tags:
-      - '*'
-  # Version-bump PRs (check_version.yml) change versions.json pins; the
-  # patches job proves the series still apply to the new sources before merge.
-  pull_request:
   workflow_dispatch:
 
 jobs:

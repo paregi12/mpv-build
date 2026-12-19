@@ -6,10 +6,6 @@ name: Libraries
 # (consumer-check/), as the release workflows do before an upload. A tag publishes only a main commit this workflow
 # passed on (publish-kotlin.yml, publish-gradle-plugin.yml). No path filters: every main commit gets a result.
 on:
-  pull_request:
-  push:
-    branches:
-      - main
   workflow_dispatch:
 
 concurrency:

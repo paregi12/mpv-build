@@ -38,9 +38,6 @@ name: Publish binaries
 # verifies everything stale (against the release main would have opened), then
 # opens no release, uploads no asset and pushes no manifest.
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
 
 # Two pushes must never interleave asset uploads or commits to main, a

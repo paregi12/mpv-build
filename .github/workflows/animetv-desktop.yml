@@ -1,0 +1,279 @@
+name: Build AnimeTV Desktop libmpv
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to publish in paregi12/mpv-build"
+        type: string
+        default: "animetv-v1"
+      publish_release:
+        description: "Create or update GitHub Release with built assets"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux-x64:
+    name: Build Linux x64 (Wayland-free)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Build libmpv in ubuntu:24.04 container
+        run: ARCH=x86_64 bash platforms/linux/container-build.sh
+
+      - name: Stage and verify Linux libmpv
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            patchelf libmujs3 liblua5.2-0 libdisplay-info1 \
+            libva2 libva-drm2 libva-x11-2 libpipewire-0.3-0t64 libpulse0 libegl1
+          LIBMPV_SRC=$(find libmpv-prefix -type f -name 'libmpv.so.*.*.*' | head -n 1)
+          test -n "$LIBMPV_SRC"
+          OUT="stage/linux-x64"
+          mkdir -p "$OUT"
+          cp -L "$LIBMPV_SRC" "$OUT/libmpv.so.2"
+          chmod 755 "$OUT/libmpv.so.2"
+          cp -r libmpv-prefix/licenses "$OUT/licenses"
+          for soname in libmujs.so.3 liblua5.2.so.0 libdisplay-info.so.1; do
+            src=$(ldconfig -p | awk -v name="$soname" '$1 == name && $2 ~ /x86-64/ { print $NF; exit }')
+            test -n "$src"
+            cp -L "$src" "$OUT/$soname"
+            chmod 755 "$OUT/$soname"
+          done
+          patchelf --set-rpath '$ORIGIN' "$OUT/libmpv.so.2"
+          echo "=== NEEDED ==="
+          readelf -d "$OUT/libmpv.so.2" | grep -E "NEEDED|RPATH|RUNPATH|SONAME"
+          if readelf -d "$OUT/libmpv.so.2" | grep -qi "wayland"; then
+            echo "Unexpected Wayland dependency in libmpv.so.2" >&2
+            exit 1
+          fi
+          echo "=== ldd ==="
+          ldd "$OUT/libmpv.so.2"
+          if ldd "$OUT/libmpv.so.2" | grep -q "not found"; then
+            echo "Unresolved shared library dependency in libmpv.so.2" >&2
+            exit 1
+          fi
+          python3 -c '
+          import ctypes, os, sys
+          lib = ctypes.CDLL(sys.argv[1], mode=os.RTLD_NOW)
+          lib.mpv_create.restype = ctypes.c_void_p
+          lib.mpv_initialize.argtypes = [ctypes.c_void_p]
+          lib.mpv_terminate_destroy.argtypes = [ctypes.c_void_p]
+          lib.mpv_terminate_destroy.restype = None
+          p = lib.mpv_create()
+          assert p, "mpv_create failed"
+          try:
+              r = lib.mpv_initialize(p)
+              assert r >= 0, f"mpv_initialize failed with code {r}"
+          finally:
+              lib.mpv_terminate_destroy(p)
+          print("Linux libmpv smoke test OK")
+          ' "$OUT/libmpv.so.2"
+          mkdir -p dist/animetv
+          tar -czf dist/animetv/libmpv-linux-x64.tar.gz -C "$OUT" .
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: libmpv-linux-x64
+          path: dist/animetv/libmpv-linux-x64.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-latest
+          - arch: x64
+            runner: macos-15-intel
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Install build dependencies
+        run: |
+          brew update
+          brew install meson ninja pkg-config ffmpeg libass libplacebo dav1d \
+            freetype fribidi harfbuzz uchardet luajit dylibbundler
+
+      - name: Build shared libmpv.2.dylib
+        run: |
+          set -euo pipefail
+          read -r MPV_URL MPV_COMMIT MPV_VERSION < <(python3 -c '
+          import json
+          c = json.load(open("versions.json"))["components"]["mpv"]
+          print(c["url"], c["commit"], c["version"])
+          ')
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          git init -q "$TMP_DIR/mpv"
+          git -C "$TMP_DIR/mpv" remote add origin "$MPV_URL"
+          git -C "$TMP_DIR/mpv" fetch --depth 1 origin "$MPV_COMMIT"
+          git -C "$TMP_DIR/mpv" checkout --detach FETCH_HEAD
+          cd "$TMP_DIR/mpv"
+          meson setup build \
+            --prefix="$TMP_DIR/install" \
+            -Dlibmpv=true \
+            -Dcplayer=false \
+            -Dbuild-date=false \
+            -Dmanpage-build=disabled \
+            -Dtests=false \
+            -Dlua=luajit \
+            -Djavascript=disabled \
+            -Duchardet=enabled \
+            -Dcoreaudio=enabled \
+            -Davfoundation=enabled \
+            -Dcocoa=disabled \
+            -Dswift-build=disabled \
+            -Dmacos-touchbar=disabled \
+            -Dmacos-media-player=disabled \
+            -Dvulkan=disabled \
+            -Dgl=disabled \
+            -Dplain-gl=disabled
+          ninja -C build
+          ninja -C build install
+          cd "$GITHUB_WORKSPACE"
+          OUT="stage/macos-${{ matrix.arch }}"
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+          DYLIB=$(find "$TMP_DIR/install/lib" -maxdepth 1 -type f -name 'libmpv*.dylib' | head -n 1)
+          test -n "$DYLIB"
+          cp "$DYLIB" "$OUT/libmpv.2.dylib"
+          chmod 755 "$OUT/libmpv.2.dylib"
+          dylibbundler -od -b -x "$OUT/libmpv.2.dylib" -d "$OUT" -p @loader_path/
+          mkdir -p "$OUT/licenses/mpv"
+          cp "$TMP_DIR/mpv/Copyright" "$TMP_DIR/mpv/LICENSE.GPL" "$TMP_DIR/mpv/LICENSE.LGPL" "$OUT/licenses/mpv/"
+          cat > "$OUT/THIRD_PARTY_NOTICES.txt" <<EOF
+          libmpv ($MPV_VERSION, $MPV_COMMIT) built from source for AnimeTV Desktop (${{ matrix.arch }})
+          using Homebrew-provided dependencies (FFmpeg, libass, libplacebo, dav1d, freetype, fribidi,
+          harfbuzz, uchardet, luajit). See licenses/mpv/ and upstream dependency licenses.
+          EOF
+          python3 - "$OUT" <<'PY'
+          import ctypes, os, pathlib, subprocess, sys
+
+          out = pathlib.Path(sys.argv[1]).resolve()
+          dylibs = sorted(out.glob("*.dylib"))
+          assert dylibs, "No dylibs staged"
+          for d in dylibs:
+              lines = subprocess.check_output(["otool", "-L", str(d)], text=True).splitlines()[2:]
+              for line in lines:
+                  dep = line.strip().split(" (", 1)[0]
+                  if not dep.startswith(("/System/", "/usr/lib/", "@loader_path/")):
+                      raise SystemExit(f"{d.name}: non-relocatable dep {dep}")
+              subprocess.check_call(["codesign", "--force", "--sign", "-", str(d)])
+
+          lib = ctypes.CDLL(str(out / "libmpv.2.dylib"), mode=os.RTLD_NOW)
+          lib.mpv_create.restype = ctypes.c_void_p
+          lib.mpv_initialize.argtypes = [ctypes.c_void_p]
+          lib.mpv_terminate_destroy.argtypes = [ctypes.c_void_p]
+          lib.mpv_terminate_destroy.restype = None
+          p = lib.mpv_create()
+          assert p, "mpv_create failed"
+          try:
+              r = lib.mpv_initialize(p)
+              assert r >= 0, f"mpv_initialize failed with code {r}"
+          finally:
+              lib.mpv_terminate_destroy(p)
+          print(f"macOS libmpv smoke test OK ({len(dylibs)} dylibs)")
+          PY
+          mkdir -p dist/animetv
+          tar -czf "dist/animetv/libmpv-macos-${{ matrix.arch }}.tar.gz" -C "$OUT" .
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: libmpv-macos-${{ matrix.arch }}
+          path: dist/animetv/libmpv-macos-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  build-windows-x64:
+    name: Package Windows x64 libmpv
+    runs-on: windows-latest
+    steps:
+      - name: Stage and verify Windows libmpv
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          # Reuse the pinned upstream edde746/mpv-build x86_64 DLL release (cold LLVM/Rust rebuild takes hours).
+          $url = 'https://github.com/edde746/mpv-build/releases/download/binaries-4841a70f1a0d/libmpv-windows-873c45e45159-x86_64.zip'
+          $sha256 = 'dd81a85d5252ef8be6c9257d7b7b3ad5c31fa856ffbfbd07fc04042ebe84cc31'
+          $tmpDir = Join-Path $env:RUNNER_TEMP 'mpv-win'
+          if (Test-Path $tmpDir) { Remove-Item -Recurse -Force $tmpDir }
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+          $zipPath = Join-Path $tmpDir 'libmpv.zip'
+          Invoke-WebRequest -Uri $url -OutFile $zipPath
+          $actual = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $sha256) { throw "SHA-256 mismatch: expected $sha256, got $actual" }
+          $extractDir = Join-Path $tmpDir 'extracted'
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $outDir = 'stage/windows-x64'
+          if (Test-Path $outDir) { Remove-Item -Recurse -Force $outDir }
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          Copy-Item -Path (Join-Path $extractDir 'libmpv-2.dll') -Destination $outDir
+          Copy-Item -Path (Join-Path $extractDir 'vulkan-1.dll') -Destination $outDir
+          Copy-Item -Recurse -Path (Join-Path $extractDir 'licenses') -Destination (Join-Path $outDir 'licenses')
+          @"
+          Windows x64 libmpv-2.dll + vulkan-1.dll mirrored from edde746/mpv-build (binaries-4841a70f1a0d).
+          SHA-256 (source zip): $sha256
+          See licenses/ for component license texts.
+          "@ | Set-Content -Path (Join-Path $outDir 'THIRD_PARTY_NOTICES.txt') -Encoding UTF8
+          $absOut = (Resolve-Path $outDir).Path
+          python -c "import ctypes, os, sys; d = sys.argv[1]; ctypes.CDLL(os.path.join(d, 'vulkan-1.dll')); lib = ctypes.CDLL(os.path.join(d, 'libmpv-2.dll')); lib.mpv_create.restype = ctypes.c_void_p; lib.mpv_initialize.argtypes = [ctypes.c_void_p]; lib.mpv_terminate_destroy.argtypes = [ctypes.c_void_p]; lib.mpv_terminate_destroy.restype = None; p = lib.mpv_create(); assert p, 'mpv_create failed'; r = lib.mpv_initialize(p); lib.mpv_terminate_destroy(p); assert r >= 0, f'mpv_initialize failed: {r}'; print('Windows libmpv smoke test OK')" $absOut
+          New-Item -ItemType Directory -Force -Path 'dist/animetv' | Out-Null
+          Compress-Archive -Path "$outDir/*" -DestinationPath 'dist/animetv/libmpv-windows-x64.zip' -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: libmpv-windows-x64
+          path: dist/animetv/libmpv-windows-x64.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    if: inputs.publish_release
+    needs: [build-linux-x64, build-macos, build-windows-x64]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          ls -lh
+          sha256sum libmpv-linux-x64.tar.gz libmpv-macos-arm64.tar.gz libmpv-macos-x64.tar.gz libmpv-windows-x64.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "${{ github.repository }}" --clobber release-assets/*
+          else
+            gh release create "$TAG" -R "${{ github.repository }}" \
+              --title "AnimeTV Desktop libmpv ($TAG)" \
+              --notes "Self-hosted libmpv desktop runtimes for AnimeTV (Linux x64 Wayland-free, macOS arm64/x64, Windows x64)." \
+              --prerelease \
+              release-assets/*
+          fi
