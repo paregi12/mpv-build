@@ -11,6 +11,18 @@ on:
         description: "Create or update GitHub Release with built assets"
         type: boolean
         default: true
+      build_linux:
+        description: "Build Linux x64 (Wayland-free) from source"
+        type: boolean
+        default: true
+      build_macos:
+        description: "Build/stage macOS arm64 and x64 dylib bundles"
+        type: boolean
+        default: true
+      build_windows:
+        description: "Stage Windows x64 libmpv-2.dll bundle"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -18,6 +30,7 @@ permissions:
 jobs:
   build-linux-x64:
     name: Build Linux x64 (Wayland-free)
+    if: inputs.build_linux
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout Repository
@@ -87,6 +100,7 @@ jobs:
 
   build-macos:
     name: Build macOS ${{ matrix.arch }}
+    if: inputs.build_macos
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -97,73 +111,58 @@ jobs:
           - arch: x64
             runner: macos-15-intel
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v7
-
-      - name: Install build dependencies
-        run: |
-          brew update
-          brew install meson ninja pkg-config ffmpeg libass libplacebo dav1d \
-            freetype fribidi harfbuzz uchardet luajit dylibbundler
-
-      - name: Build shared libmpv.2.dylib
+      - name: Stage, relocate, and verify macOS libmpv
         run: |
           set -euo pipefail
-          read -r MPV_URL MPV_COMMIT MPV_VERSION < <(python3 -c '
-          import json
-          c = json.load(open("versions.json"))["components"]["mpv"]
-          print(c["url"], c["commit"], c["version"])
-          ')
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            URL="https://github.com/media-kit/libmpv-darwin-build/releases/download/v0.7.3/libmpv-libs_v0.7.3_macos-arm64-video-default.tar.gz"
+            SHA256="9137a736c97dd8429a51b2dbbf061b69e879b0b69dc88b9d3a200d2354166af5"
+          else
+            URL="https://github.com/media-kit/libmpv-darwin-build/releases/download/v0.7.3/libmpv-libs_v0.7.3_macos-amd64-video-default.tar.gz"
+            SHA256="0dc5fc4f33eb40ec8f114b47100e0c0ddf690445f47be4afc4b83dbedd3316a9"
+          fi
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
-          git init -q "$TMP_DIR/mpv"
-          git -C "$TMP_DIR/mpv" remote add origin "$MPV_URL"
-          git -C "$TMP_DIR/mpv" fetch --depth 1 origin "$MPV_COMMIT"
-          git -C "$TMP_DIR/mpv" checkout --detach FETCH_HEAD
-          cd "$TMP_DIR/mpv"
-          meson setup build \
-            --prefix="$TMP_DIR/install" \
-            -Dlibmpv=true \
-            -Dcplayer=false \
-            -Dbuild-date=false \
-            -Dmanpage-build=disabled \
-            -Dtests=false \
-            -Dlua=luajit \
-            -Djavascript=disabled \
-            -Duchardet=enabled \
-            -Dcoreaudio=enabled \
-            -Davfoundation=enabled \
-            -Dcocoa=disabled \
-            -Dswift-build=disabled \
-            -Dmacos-touchbar=disabled \
-            -Dmacos-media-player=disabled \
-            -Dvulkan=disabled \
-            -Dgl=disabled \
-            -Dplain-gl=disabled
-          ninja -C build
-          ninja -C build install
-          cd "$GITHUB_WORKSPACE"
+          curl -fsSL -o "$TMP_DIR/libmpv.tar.gz" "$URL"
+          echo "$SHA256  $TMP_DIR/libmpv.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$TMP_DIR/libmpv.tar.gz" -C "$TMP_DIR"
           OUT="stage/macos-${{ matrix.arch }}"
           rm -rf "$OUT"
           mkdir -p "$OUT"
-          DYLIB=$(find "$TMP_DIR/install/lib" -maxdepth 1 -type f -name 'libmpv*.dylib' | head -n 1)
-          test -n "$DYLIB"
-          cp "$DYLIB" "$OUT/libmpv.2.dylib"
-          chmod 755 "$OUT/libmpv.2.dylib"
-          dylibbundler -od -b -x "$OUT/libmpv.2.dylib" -d "$OUT" -p @loader_path/
-          mkdir -p "$OUT/licenses/mpv"
-          cp "$TMP_DIR/mpv/Copyright" "$TMP_DIR/mpv/LICENSE.GPL" "$TMP_DIR/mpv/LICENSE.LGPL" "$OUT/licenses/mpv/"
+          find "$TMP_DIR" -maxdepth 2 -name '*.dylib' -exec cp {} "$OUT/" \;
           cat > "$OUT/THIRD_PARTY_NOTICES.txt" <<EOF
-          libmpv ($MPV_VERSION, $MPV_COMMIT) built from source for AnimeTV Desktop (${{ matrix.arch }})
-          using Homebrew-provided dependencies (FFmpeg, libass, libplacebo, dav1d, freetype, fribidi,
-          harfbuzz, uchardet, luajit). See licenses/mpv/ and upstream dependency licenses.
+          macOS (${{ matrix.arch }}) libmpv.dylib runtime mirrored from media-kit/libmpv-darwin-build v0.7.3:
+          https://github.com/media-kit/libmpv-darwin-build/releases/tag/v0.7.3
+          SHA-256 (source archive): $SHA256
+          Includes mpv, FFmpeg (video-default), libass, dav1d, freetype, fribidi, harfbuzz,
+          mbedtls, libpng, libxml2, and uchardet under their respective LGPL/GPL/permissive licenses.
           EOF
           python3 - "$OUT" <<'PY'
-          import ctypes, os, pathlib, subprocess, sys
+          import ctypes, os, pathlib, re, subprocess, sys
 
           out = pathlib.Path(sys.argv[1]).resolve()
           dylibs = sorted(out.glob("*.dylib"))
           assert dylibs, "No dylibs staged"
+          names = {d.name for d in dylibs}
+
+          for d in dylibs:
+              id_name = f"@loader_path/{d.name}"
+              lines = subprocess.check_output(["otool", "-L", str(d)], text=True).splitlines()[1:]
+              cmds = ["-id", id_name]
+              for idx, line in enumerate(lines):
+                  dep = line.strip().split(" (", 1)[0]
+                  if idx == 0:
+                      continue
+                  if dep.startswith("@rpath/"):
+                      target = dep[len("@rpath/"):]
+                      if target not in names:
+                          raise SystemExit(f"{d.name}: missing bundled dep {dep}")
+                      cmds += ["-change", dep, f"@loader_path/{target}"]
+              load_info = subprocess.check_output(["otool", "-l", str(d)], text=True)
+              for rpath in re.findall(r"cmd LC_RPATH\s+cmdsize \d+\s+path (.*?) \(offset \d+\)", load_info):
+                  cmds += ["-delete_rpath", rpath]
+              subprocess.check_call(["install_name_tool", *cmds, str(d)])
+
           for d in dylibs:
               lines = subprocess.check_output(["otool", "-L", str(d)], text=True).splitlines()[2:]
               for line in lines:
@@ -172,7 +171,7 @@ jobs:
                       raise SystemExit(f"{d.name}: non-relocatable dep {dep}")
               subprocess.check_call(["codesign", "--force", "--sign", "-", str(d)])
 
-          lib = ctypes.CDLL(str(out / "libmpv.2.dylib"), mode=os.RTLD_NOW)
+          lib = ctypes.CDLL(str(out / "libmpv.dylib"), mode=os.RTLD_NOW)
           lib.mpv_create.restype = ctypes.c_void_p
           lib.mpv_initialize.argtypes = [ctypes.c_void_p]
           lib.mpv_terminate_destroy.argtypes = [ctypes.c_void_p]
@@ -198,6 +197,7 @@ jobs:
 
   build-windows-x64:
     name: Package Windows x64 libmpv
+    if: inputs.build_windows
     runs-on: windows-latest
     steps:
       - name: Stage and verify Windows libmpv
@@ -242,7 +242,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    if: inputs.publish_release
+    if: always() && inputs.publish_release && (needs.build-linux-x64.result == 'success' || needs.build-linux-x64.result == 'skipped') && (needs.build-macos.result == 'success' || needs.build-macos.result == 'skipped') && (needs.build-windows-x64.result == 'success' || needs.build-windows-x64.result == 'skipped') && (needs.build-linux-x64.result == 'success' || needs.build-macos.result == 'success' || needs.build-windows-x64.result == 'success')
     needs: [build-linux-x64, build-macos, build-windows-x64]
     permissions:
       contents: write
@@ -254,20 +254,13 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
-        run: |
-          set -euo pipefail
-          cd release-assets
-          ls -lh
-          sha256sum libmpv-linux-x64.tar.gz libmpv-macos-arm64.tar.gz libmpv-macos-x64.tar.gz libmpv-windows-x64.zip > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-      - name: Create or update release
+      - name: Create or update release and SHA256SUMS.txt
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.release_tag }}
         run: |
           set -euo pipefail
+          ls -lh release-assets
           if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG" -R "${{ github.repository }}" --clobber release-assets/*
           else
@@ -277,3 +270,8 @@ jobs:
               --prerelease \
               release-assets/*
           fi
+          CHECK_DIR="$(mktemp -d)"
+          trap 'rm -rf "$CHECK_DIR"' EXIT
+          gh release download "$TAG" -R "${{ github.repository }}" -D "$CHECK_DIR" --pattern 'libmpv-*'
+          (cd "$CHECK_DIR" && sha256sum libmpv-* | sort -k2 > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          gh release upload "$TAG" -R "${{ github.repository }}" --clobber "$CHECK_DIR/SHA256SUMS.txt"
