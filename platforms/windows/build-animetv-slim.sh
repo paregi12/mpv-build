@@ -16,6 +16,12 @@ if [[ "${MSYSTEM:-}" != "UCRT64" ]]; then
   exit 1
 fi
 
+export GIT_CONFIG_COUNT=2
+export GIT_CONFIG_KEY_0=core.autocrlf
+export GIT_CONFIG_VALUE_0=false
+export GIT_CONFIG_KEY_1=core.eol
+export GIT_CONFIG_VALUE_1=lf
+
 win_path() {
   cygpath -m "$1"
 }

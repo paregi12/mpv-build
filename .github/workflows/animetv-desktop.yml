@@ -350,6 +350,12 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
+      - name: Preserve LF line endings for patches and source clones
+        shell: pwsh
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
       - name: Checkout Repository
         uses: actions/checkout@v7
 
