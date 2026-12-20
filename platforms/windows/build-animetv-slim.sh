@@ -397,8 +397,6 @@ main() {
     -Drubberband=disabled \
     -Dvapoursynth=disabled \
     -Dsixel=disabled \
-    -Dlibcurl=disabled \
-    -Dsubrandr=disabled \
     -Dc_args="['-Wno-error=int-conversion']" \
     -Dc_link_args="['-static-libgcc','-static-libstdc++','-Wl,-Bstatic','-l:libwinpthread.a','-Wl,-Bdynamic']" \
     -Dcpp_link_args="['-static-libgcc','-static-libstdc++','-Wl,-Bstatic','-l:libwinpthread.a','-Wl,-Bdynamic']"
