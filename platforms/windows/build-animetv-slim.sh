@@ -362,6 +362,20 @@ main() {
   apply_patch_series mpv "$srcdir/mpv-${MPV_VERSION}"
   cd "mpv-${MPV_VERSION}"
 
+  # Pure-C libmpv links with gcc, so pull static libstdc++ right after libgraphite2.a.
+  if [[ -f /ucrt64/lib/pkgconfig/graphite2.pc ]]; then
+    local libstdcxx libwinpthread
+    libstdcxx="$(cygpath -m "$(gcc -print-file-name=libstdc++.a)")"
+    libwinpthread="$(cygpath -m "$(gcc -print-file-name=libwinpthread.a)")"
+    mkdir -p "$prefix/lib/pkgconfig"
+    cp /ucrt64/lib/pkgconfig/graphite2.pc "$prefix/lib/pkgconfig/graphite2.pc"
+    if grep -q '^Libs\.private:' "$prefix/lib/pkgconfig/graphite2.pc"; then
+      sed -i "s|^Libs\\.private:.*|& $libstdcxx $libwinpthread|" "$prefix/lib/pkgconfig/graphite2.pc"
+    else
+      printf '\nLibs.private: %s %s\n' "$libstdcxx" "$libwinpthread" >> "$prefix/lib/pkgconfig/graphite2.pc"
+    fi
+  fi
+
   # Keep d3d11 VO disabled (it requires shaderc + spirv-cross); AnimeTV uses SW render API
   # with d3d11va/dxva2 hwdec via d3d-hwaccel / d3d9-hwaccel.
   meson setup build \
